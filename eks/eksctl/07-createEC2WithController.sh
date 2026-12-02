@@ -167,9 +167,17 @@ if [[ -z "$EC2_SG_ID" || "$EC2_SG_ID" == "None" ]]; then
   aws ec2 authorize-security-group-ingress --region "$AWS_REGION" --group-id "$EC2_SG_ID" \
     --source-group "$ALB_SG_ID" --protocol tcp --port 443 >/dev/null
 
-  log "Authorizing inbound SSH (22) from ${ADMIN_SSH_CIDR}..."
-  aws ec2 authorize-security-group-ingress --region "$AWS_REGION" --group-id "$EC2_SG_ID" \
-    --cidr "$ADMIN_SSH_CIDR" --protocol tcp --port 22 >/dev/null
+  # SSH (22) is opt-in: only when an SSH key pair is configured. Otherwise use SSM Session Manager (no inbound rule).
+  if [[ -n "$EC2_KEY_NAME" ]]; then
+    log "Authorizing inbound SSH (22) from ${ADMIN_SSH_CIDR}..."
+    # EC2_CONTROLLER_SSH_CIDR may be a comma-separated list: one SG rule per CIDR, since --cidr accepts only one.
+    while IFS= read -r ssh_cidr; do
+      aws ec2 authorize-security-group-ingress --region "$AWS_REGION" --group-id "$EC2_SG_ID" \
+        --cidr "$ssh_cidr" --protocol tcp --port 22 >/dev/null
+    done < <(printf '%s' "$ADMIN_SSH_CIDR" | tr -d "\"' \t" | tr ',' '\n' | sed '/^$/d')
+  else
+    log "No EC2_CONTROLLER_KEY_NAME set: port 22 stays closed; use SSM Session Manager."
+  fi
   # Outbound: default SG egress (all traffic) already applies — nothing to add.
   success "Security group created: ${EC2_SG_ID}"
 else
@@ -521,6 +529,9 @@ success "Route53 alias record upserted."
 # =============================================================================
 # SUMMARY
 # =============================================================================
+log "Verifying inbound exposure (read-only)..."
+"$(dirname "${BASH_SOURCE[0]}")/10-verifyNetworkExposure.sh" || error "Network exposure check failed — see FAIL lines above (the instance is up; fix and re-run 10-verifyNetworkExposure.sh)"
+
 echo
 success "Done. Summary:"
 echo "  Instance ID         : ${INSTANCE_ID}"

@@ -230,6 +230,11 @@ success "Envoy Service: ${ENVOY_SVC}"
 #   - anything else                ALB_EXTRA_CIDRS
 # Each CIDR becomes one SG rule per listener port (default SG quota: 60 rules).
 command -v jq >/dev/null || error "jq not found on PATH"
+source ./_net-guard-lib.sh
+# Operator-supplied inputs must be valid and never open the world. Tailscale is
+# mandatory so a GitHub-only allowlist can't leave the UI unreachable/unreviewed.
+ng_validate_cidrs ALB_TAILSCALE_CIDRS "${ALB_TAILSCALE_CIDRS:-}"
+ng_validate_cidrs ALB_EXTRA_CIDRS "${ALB_EXTRA_CIDRS:-}" --allow-empty
 INBOUND_CIDRS="${ALB_TAILSCALE_CIDRS:-},${ALB_EXTRA_CIDRS:-}"
 
 if [[ "${ALB_ALLOW_GITHUB_WEBHOOKS:-true}" == "true" ]]; then
@@ -255,6 +260,7 @@ fi
 # De-duplicate, drop empties, join with commas.
 ALB_INBOUND_CIDRS=$(printf '%s' "${INBOUND_CIDRS}" | tr ',' '\n' | sed '/^$/d' | sort -u | paste -sd, -)
 [[ -n "${ALB_INBOUND_CIDRS}" ]] || error "ALB source allowlist is empty; refusing to create an open ALB"
+ng_validate_cidrs "final ALB inbound-cidrs" "${ALB_INBOUND_CIDRS}"
 log "ALB inbound-cidrs: ${ALB_INBOUND_CIDRS}"
 
 # ASSUMPTION: HTTP:80 is dropped (it only redirected to 443), which halves the SG
@@ -324,5 +330,15 @@ if [[ -n "${ALB_DNS}" ]]; then
 else
   error "ALB was not provisioned. Check: kubectl describe ingress cjoc-alb -n ${ENVOY_GW_NAMESPACE}"
 fi
+
+log "Verifying inbound exposure (read-only)..."
+# Exit 3 = ALB security group not reconciled yet: retry for ~2 min. Any other non-zero (FAIL) stops at once.
+verify_rc=0
+for _try in 1 2 3 4 5 6 7 8 9 10 11 12; do
+  VERIFY_STRICT_RECONCILE=true ./10-verifyNetworkExposure.sh && { verify_rc=0; break; } || verify_rc=$?
+  [[ "$verify_rc" -eq 3 ]] || break
+  log "ALB not reconciled yet (attempt ${_try}/12); retrying in 10s..."; sleep 10
+done
+[[ "$verify_rc" -eq 0 ]] || error "Network exposure check failed (exit ${verify_rc}) — see output above (the ALB is up; fix the allowlist and re-run 04-installEnvoy.sh)"
 
 success "Installation completed successfully."

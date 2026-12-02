@@ -175,12 +175,12 @@ Variables (all in [`.env-template`](.env-template)):
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `ALB_TAILSCALE_CIDRS` | `XX.XXX.XXX.XXX/32` | Tailscale app connector egress IP(s), comma-separated. Default is `app-connector-us-east-1` from the CloudBees doc; verify it against the current doc, since it can change. |
+| `ALB_TAILSCALE_CIDRS` | none (required) | Tailscale app connector egress IP(s), comma-separated. The CloudBees doc lists `app-connector-us-east-1`; verify against the current doc, since it can change. |
 | `ALB_ALLOW_GITHUB_WEBHOOKS` | `true` | Adds the IPv4 `hooks` ranges fetched from `api.github.com/meta` at install time. Needs `curl`, `jq` and internet access; the script aborts if the fetch fails. |
 | `ALB_ALLOW_NAT_EIP` | `true` | Adds the cluster VPC's NAT gateway EIP, so pods and agents that call `CJOC_HOST_NAME` through the public ALB are not blocked. The script aborts if no NAT EIP is found. |
 | `ALB_EXTRA_CIDRS` | empty | Additional comma-separated CIDRs. |
 | `ALB_LISTEN_HTTP` | `false` | `false` = HTTPS :443 only. `true` = also HTTP :80 with a redirect to 443; this doubles the number of SG rules. |
-| `EKS_PUBLIC_ACCESS_CIDRS` | `"XX.XXX.XXX.XXX/32"` | Quoted, comma-separated list rendered into `publicAccessCIDRs`. Keep the inner double quotes, e.g. `'"1.2.3.4/32","5.6.7.8/32"'`. |
+| `EKS_PUBLIC_ACCESS_CIDRS` | none (required) | Quoted, comma-separated list rendered into `publicAccessCIDRs`. Keep the inner double quotes, e.g. `'"1.2.3.4/32","5.6.7.8/32"'`. |
 
 Notes:
 
@@ -190,6 +190,14 @@ Notes:
 - **Hostname routing.** `CJOC_HOST_NAME` (`ci.<USER_ID>.aws.ps.beescloud.com`) must resolve and route through Tailscale VPN.
 - **EC2 controller.** [`07-createEC2WithController.sh`](07-createEC2WithController.sh) allows 8080/80/443 from the ALB's security group only, so it inherits this restriction.
 - **Existing cluster.** The template change only affects new clusters. To restrict a running cluster: `eksctl utils set-public-access-cidrs --cluster <name> <cidr> --approve` (changes the control-plane endpoint; review first). Re-running `04-installEnvoy.sh` updates the ALB allowlist.
+- **Known exceptions.** These items are deliberate deviations from "only Tailscale and GitHub". [`10-verifyNetworkExposure.sh`](10-verifyNetworkExposure.sh) reports them as `WARN`, not `FAIL`.
+
+  | Exception | Why it exists | How to close it |
+  | --- | --- | --- |
+  | NAT gateway EIP on the ALB (`ALB_ALLOW_NAT_EIP=true`) | Pods and agents reach `CJOC_HOST_NAME` through the public ALB, so their egress IP must be allowed. | Set `ALB_ALLOW_NAT_EIP=false` and give pods an internal route to CJOC (in-cluster Service or private DNS override). Test first, since agents lose their controller connection if the route is missing. Then re-run `04-installEnvoy.sh`. |
+  | SSH (22) on the EC2 controller SG | Only created when `EC2_CONTROLLER_KEY_NAME` is set; otherwise port 22 stays closed and SSM Session Manager is the access path. Source is `EC2_CONTROLLER_SSH_CIDR` (comma-separated, one SG rule per CIDR; the template sets it to `ALB_TAILSCALE_CIDRS`; unset = VPC CIDR). | Leave `EC2_CONTROLLER_KEY_NAME` unset, or delete the port-22 rule from the `*-ec2-controller-sg` group. |
+
+- **Guards and verification.** `01-createCluster.sh` and `04-installEnvoy.sh` refuse to run if `EKS_PUBLIC_ACCESS_CIDRS` or `ALB_TAILSCALE_CIDRS` is empty or invalid, or if any CIDR is `0.0.0.0/0` or shorter than `/8` ([`_net-guard-lib.sh`](_net-guard-lib.sh)). `10-verifyNetworkExposure.sh` is read-only; it runs at the end of `04-installEnvoy.sh` and `07-createEC2WithController.sh` and exits 3 (instead of 0) with `VERIFY_STRICT_RECONCILE=true` when the ALB security group has not yet picked up the Ingress CIDRs (`04-installEnvoy.sh` retries on that for ~2 min, and stops at once on a `FAIL`). It can be run any time, with Tailscale connected and AWS credentials loaded.
 - **Validate:**
 
   ```bash
@@ -426,6 +434,7 @@ agent pods will stay `Pending` indefinitely.
 | 00 | [`00-login.sh`](00-login.sh) | Only sources `.env` (the `aws sso login` / `AWS_*` key export lines are comments). Authenticate to AWS yourself before running any script. |
 | 01 | [`01-createAll.sh`](01-createAll.sh) | Runs the full creation sequence by calling the scripts below in order. Flags: `--install-optional-resources`, `--yes` (otherwise asks `[Y/n/q]` per step), `--dry-run`. Skips existing non-idempotent resources, aborts on the first failure. See [Execution Sequence](#execution-sequence). |
 | 01 | [`01-createCluster.sh`](01-createCluster.sh) | Renders [`eksctl-config.yaml.tpl`](eksctl-config.yaml.tpl) and creates the EKS cluster, VPC, managed node groups (`controllers` and `agents`, both tainted for workload isolation; `system`, untainted, for cluster add-ons — see [Node Groups & Workload Isolation](#node-groups--workload-isolation)), OIDC/IRSA and Pod Identity, and the EBS/EFS CSI + Pod Identity Agent add-ons. Migrates to EKS Pod Identity and writes kubeconfig. The public API endpoint is restricted to `EKS_PUBLIC_ACCESS_CIDRS` (`publicAccessCIDRs`), so run it while connected to Tailscale (see [Network Access](#network-access-tailscale-vpn-and-security-groups)). |
+| 10 | [`10-verifyNetworkExposure.sh`](10-verifyNetworkExposure.sh) | Read-only check that the only inbound paths are Tailscale and GitHub webhook ranges: ALB annotation vs. real ALB SG rules, EKS public endpoint, any `0.0.0.0/0` or `::/0` SG rule in the VPC, other internet-facing load balancers. Exits 1 on `FAIL`; documented exceptions are `WARN`. See [Network Access](#network-access-tailscale-vpn-and-security-groups). |
 | 01 | [`01-scaleDownNodePools.sh`](01-scaleDownNodePools.sh) | Scales every managed node group to 0 to park the environment (saves EC2 cost only — control plane, NAT, ALB, EBS/EFS keep billing). Saves current sizes to [`.nodepool-scale-state.json`](.nodepool-scale-state.json). |
 | 01 | [`01-scaleUpNodePools.sh`](01-scaleUpNodePools.sh) | Restores node groups to the sizes recorded by the scale-down script (or explicit `--nodes*` flags / config defaults if that state file is missing). |
 | 01 | [`01-deleteCluster.sh`](01-deleteCluster.sh) | Bare `eksctl delete cluster` for the config in this directory. No detection of add-on resources, no orphan scan; use [`09-deleteAll.sh`](09-deleteAll.sh) for a proper teardown. |
